@@ -252,6 +252,15 @@ def model_of_run(path, expected_key, option):
     )
 
 
+def used_10x_filter(path):
+    """True when the evaluation run in path covered only the sections aav_10x_filter.py kept (--sections)."""
+    summary = os.path.join(os.path.dirname(os.path.abspath(prediction_folder(path))), "summary.txt")
+    if not os.path.exists(summary):
+        return False
+    with open(summary) as f:
+        return "kept by the 10x AAV filter" in f.readline()
+
+
 def read_prediction(path):
     with Image.open(path) as image:
         return np.asarray(image.convert("L")) > 127
@@ -840,12 +849,17 @@ def main():
 
     aav_files = gfp_files = {}
     aav_model = gfp_model = ""
+    aav_filtered = has_predictions and used_10x_filter(args.pred_aav)
+    filtered_out = []   # sections the 10x AAV filter left out: 0 predicted, not missing
     if has_predictions:
         aav_model = model_of_run(args.pred_aav, AAV_KEY, "--pred-aav")
         gfp_model = model_of_run(args.pred_gfp, GFP_KEY, "--pred-gfp")
         aav_files = {section_of_prediction(p): p for p in glob(os.path.join(prediction_folder(args.pred_aav), "*.png"))}
         gfp_files = {section_of_prediction(p): p for p in glob(os.path.join(prediction_folder(args.pred_gfp), "*.png"))}
         print(f"predicted AAV masks: {len(aav_files)} from {aav_model}")
+        if aav_filtered:
+            print("  the AAV run covered only the sections the 10x AAV filter kept: sections it left out count as "
+                  "0 predicted AAV and starter cells")
         print(f"predicted GFP masks: {len(gfp_files)} from {gfp_model}")
         os.makedirs(pred_dir, exist_ok=True)
 
@@ -921,6 +935,12 @@ def main():
                 row["pred"] = int((shares >= args.min_overlap).sum())
                 for t in thresholds:
                     totals["pred"][t] += int((shares >= t).sum())
+            elif aav_filtered and name in gfp_files:
+                # the 10x AAV filter left this section out, so the AAV model never saw it: no AAV cells predicted
+                filtered_out.append(name)
+                save_mask(np.zeros_like(read_prediction(gfp_files[name])), os.path.join(pred_dir, f"{name}.mat"))
+                for key in ("pred", "pred_before_gate", "aav_pred", "aav_pred_before_gate", "aav_dropped"):
+                    row[key] = 0
             else:
                 missing_predictions.append(name)
                 if name in aav_files:   # no GFP prediction: no starter cells, but the AAV cells can still be counted
@@ -952,6 +972,8 @@ def main():
         ("pairing", "one to one, best overlap first; cells are connected pixels, diagonals included"),
         ("starter masks", f"{gt_dir} ; {pred_dir}" if has_predictions else gt_dir),
         ("sections without both predicted masks", ", ".join(missing_predictions) or "none"),
+        ("left out by the 10x AAV filter (0 predicted)",
+         (", ".join(filtered_out) or "none") if aav_filtered else "not used: the AAV run covered every section"),
         ("injection-site gate", gate["status"]),
     ]
     if "peak" in gate:
