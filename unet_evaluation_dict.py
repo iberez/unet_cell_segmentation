@@ -5,6 +5,10 @@
     python3 unet_evaluation_dict.py --split test   # one model on its own test set: once, at the very end
     python3 unet_evaluation_dict.py --split train  # one model on its own training set (slide split: writes hard negatives)
     python3 unet_evaluation_dict.py --all --images DIR --masks DIR   # one model on every section of a new brain
+    python3 unet_evaluation_dict.py --all --images DIR --masks DIR --sections   # ... only the sections that
+                                   # aav_10x_filter.py kept: the "yes" rows of the "kept" column of
+                                   # <brain>_aav_10x_filter.csv next to DIR (or --sections PATH for another CSV, or a
+                                   # .txt list); results then go to evaluation/all10x_<model>_<time>/
 
 --weights picks the model for --split and --all: a path, or just its name in the models folder ("aav_section").
 The model is evaluated with the channel, mask and MULTI_BRAIN setting recorded next to its weights, whatever
@@ -696,6 +700,8 @@ def results_label(args, model_name):
     """Name of the results folder, before the time: cv_aav, val_aav_section, all_aav_section, test_section, ..."""
     if args.cv:
         return "_".join(["cv"] + tr.output_tags())
+    if args.all and getattr(args, "sections", None) is not None:
+        return f"all10x_{model_name}"   # only the sections the 10x AAV filter kept
     return f"{'all' if args.all else args.split}_{model_name}"
 
 
@@ -774,6 +780,33 @@ def pairs_in_folders(image_folder, mask_folder):
     return tr.check_pair_shapes(images, segs)
 
 
+def kept_sections(path, image_folder):
+    """The sections aav_10x_filter.py kept: rows of its CSV whose "kept" column is "yes".
+
+    path None means the default, <brain>_aav_10x_filter.csv in the folder that holds the image folder (where the
+    filter writes it). A .txt file is read as a list of section names, one per line.
+    """
+    if path is None:
+        folder = os.path.basename(os.path.abspath(image_folder))
+        brain = folder.split("_raw_input")[0].removesuffix("_single_section") or folder
+        path = os.path.join(os.path.dirname(os.path.abspath(image_folder)), f"{brain}_aav_10x_filter.csv")
+    if not os.path.isfile(path):
+        raise SystemExit(f"--sections: {path} not found (run aav_10x_filter.py on these images first, or give the "
+                         "path of its CSV)")
+    if path.endswith(".txt"):
+        with open(path) as f:
+            names = {line.strip() for line in f if line.strip()}
+    else:
+        with open(path, newline="") as f:
+            rows = list(csv.DictReader(f))
+        if not rows or "section" not in rows[0] or "kept" not in rows[0]:
+            raise SystemExit(f"--sections: {path} has no 'section' and 'kept' columns")
+        names = {row["section"] for row in rows if row["kept"].strip().lower() == "yes"}
+    if not names:
+        raise SystemExit(f"--sections: {path} keeps no sections")
+    return names, path
+
+
 def main():
     parser = argparse.ArgumentParser(description="Evaluate trained U-Nets on sections they were not trained on.")
     which = parser.add_mutually_exclusive_group(required=True)
@@ -792,7 +825,14 @@ def main():
         help=f"model for --split and --all: a path or a name in {tr.MODEL_FOLDER}/ (e.g. aav_section); evaluated with "
         "the channel and mask it was trained on (default: the model the settings in unet_training_dict.py point to)",
     )
+    parser.add_argument(
+        "--sections", nargs="?", const="", default=None, metavar="CSV",
+        help="with --all: evaluate only the sections aav_10x_filter.py kept (its CSV's \"kept\" column, or a .txt list "
+        "of names). Without a path: <brain>_aav_10x_filter.csv in the folder that holds --images",
+    )
     args = parser.parse_args()
+    if args.sections is not None and not args.all:
+        parser.error("--sections goes with --all")
     if args.cv and args.weights:
         parser.error("--weights goes with --split or --all; --cv always uses the fold models")
     if args.all and not (args.images and args.masks):
@@ -816,6 +856,18 @@ def main():
     if args.all:
         # a new brain: every image/mask pair in the two folders given
         images, segs = pairs_in_folders(args.images, args.masks)
+        if args.sections is not None:
+            keep, sections_file = kept_sections(args.sections or None, args.images)
+            paired = {tr.section_name(image) for image in images}
+            pairs = [(i, s) for i, s in zip(images, segs) if tr.section_name(i) in keep]
+            if not pairs:
+                raise SystemExit(f"--sections: none of the {len(keep)} kept sections in {sections_file} has an "
+                                 "image/mask pair here")
+            images, segs = map(list, zip(*pairs))
+            print(f"--sections: {len(images)} of {len(paired)} sections, as kept in {sections_file}")
+            without_pair = sorted(keep - paired)
+            if without_pair:
+                print(f"  kept but without an image/mask pair, so not evaluated: {', '.join(without_pair)}")
     else:
         # the same pairing and size check as in training
         images, segs = tr.list_pairs(data_dir)
@@ -839,6 +891,9 @@ def main():
             # every section counts: none of them was seen in training
             files = [{"image": image, "label": seg} for image, seg in zip(images, segs)]
             label = f"all sections in {os.path.abspath(args.images)}"
+            if args.sections is not None:
+                label = (f"the {len(files)} sections kept by the 10x AAV filter ({os.path.basename(sections_file)}) "
+                         f"in {os.path.abspath(args.images)}")
         else:
             sets, mode = sets_of_model(weights, images, segs, data_dir)
             files = sets[args.split]
