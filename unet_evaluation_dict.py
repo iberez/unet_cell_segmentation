@@ -666,11 +666,28 @@ def resolve_weights(name, data_dir):
     raise SystemExit(f"{name} not found (also looked for {', '.join(candidates[1:])})")
 
 
+# The channel/mask pair without a name in unet_training_dict.CHANNEL_NAMES: its models have no name in front
+# (section.pth, final.pth). Used when a model's record predates recording the channel.
+UNNAMED_CHANNEL = (0, "BW_I2")
+
+
+def channel_from_name(weights_path):
+    """(raw channel, mask) for a model whose record doesn't name them, from the name in front of its file name:
+    "aav_section.pth" -> the pair named "aav" in CHANNEL_NAMES; no name in front ("section.pth") -> UNNAMED_CHANNEL.
+    """
+    stem = os.path.splitext(os.path.basename(weights_path))[0]
+    for pair, name in tr.CHANNEL_NAMES.items():
+        if stem.startswith(f"{name}_"):
+            return pair
+    return UNNAMED_CHANNEL
+
+
 def adopt_model_settings(weights_path):
     """Set RAW_CHANNEL, MASK_KEY and MULTI_BRAIN to what the model was trained with, as its record says.
 
-    Records written before the channel was recorded keep the current RAW_CHANNEL and MASK_KEY. Every model
-    trained before MULTI_BRAIN existed was trained on one brain.
+    Records written before the channel was recorded name no channel: it is then taken from the model's file name
+    (channel_from_name), never from what unet_training_dict.py happens to be set to now, which may be another
+    channel. Every model trained before MULTI_BRAIN existed was trained on one brain.
     """
     info = {}
     info_path = tr.model_info_path(weights_path)
@@ -682,7 +699,9 @@ def adopt_model_settings(weights_path):
         tr.RAW_CHANNEL, tr.MASK_KEY = info["raw_channel"], info["mask_key"]
         where = "as recorded with the model"
     else:
-        where = "from unet_training_dict.py (this model's record doesn't name its channel)"
+        tr.RAW_CHANNEL, tr.MASK_KEY = channel_from_name(weights_path)
+        where = ("from the model's file name (its record doesn't name its channel; add \"raw_channel\" and "
+                 f"\"mask_key\" to {info_path} to make it explicit)")
     tr.MULTI_BRAIN = bool(info.get("multi_brain", False))
     print(
         f"model {weights_path}: raw channel {tr.RAW_CHANNEL}, mask {tr.MASK_KEY}"
